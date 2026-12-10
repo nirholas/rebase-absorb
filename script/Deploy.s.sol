@@ -30,28 +30,50 @@ import {RebaseAbsorbHook} from "src/hooks/RebaseAbsorbHook.sol";
  * Salt mining is a view loop that never reaches the chain, but it does consume script gas; some chains need
  * `--gas-limit 30000000000` or it fails with `EvmError: OutOfGas` inside the miner.
  *
- * Requires `PRIVATE_KEY` in the environment (or `--account` / `--ledger`). Re-running is safe: a hook already
+ * Requires `SWAP_FEE_BPS`, `SHARE_NAME` and `SHARE_SYMBOL` in the environment: the pool's swap fee and the name of its
+ * share token are constructor arguments that cannot change afterwards. For example, the terms the tests use:
+ *
+ *   SWAP_FEE_BPS=30 SHARE_NAME="Rebase Absorb LP" SHARE_SYMBOL=RA-LP
+ *
+ * Also requires `PRIVATE_KEY` in the environment (or `--account` / `--ledger`). Re-running is safe: a hook already
  * deployed at its mined address is reported and skipped rather than redeployed.
  */
 contract DeployRebaseAbsorb is Script {
     uint160 internal constant FLAGS = uint160(Hooks.BEFORE_INITIALIZE_FLAG | Hooks.BEFORE_ADD_LIQUIDITY_FLAG | Hooks.BEFORE_REMOVE_LIQUIDITY_FLAG | Hooks.BEFORE_SWAP_FLAG | Hooks.BEFORE_SWAP_RETURNS_DELTA_FLAG);
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    uint256 public _swapFeeBps;
+    /// @dev `SWAP_FEE_BPS` is not a fee: the hook's constructor needs it below 10000.
+    error SwapFeeTooHigh(uint256 value);
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    string public shareName;
+    /// @dev `SHARE_NAME` and `SHARE_SYMBOL` name the pool's share token, which cannot be renamed after deployment.
+    error ShareTokenUnnamed();
 
-    /// @notice Set before deploying: this is part of what the pool is, and it cannot change afterwards.
-    string public shareSymbol;
+    /// @notice Reads the pool's terms from `SWAP_FEE_BPS` (basis points, below 10000), `SHARE_NAME` and
+    /// `SHARE_SYMBOL`. They are constructor arguments and cannot change after deployment, so they are supplied by
+    /// whoever deploys rather than baked into the script.
+    function termsFromEnv() public view returns (uint256 swapFeeBps, string memory shareName, string memory shareSymbol) {
+        return checkedTerms(vm.envUint("SWAP_FEE_BPS"), vm.envString("SHARE_NAME"), vm.envString("SHARE_SYMBOL"));
+    }
 
+    /// @notice Refuses terms the hook would deploy with but nobody meant: a fee of the whole trade or more, or a share
+    /// token with no name or symbol.
+    function checkedTerms(uint256 swapFeeBps, string memory shareName, string memory shareSymbol)
+        public
+        pure
+        returns (uint256, string memory, string memory)
+    {
+        if (swapFeeBps >= 10_000) revert SwapFeeTooHigh(swapFeeBps);
+        if (bytes(shareName).length == 0 || bytes(shareSymbol).length == 0) revert ShareTokenUnnamed();
+        return (swapFeeBps, shareName, shareSymbol);
+    }
 
     function run() external {
         IPoolManager manager = Chains.poolManager(block.chainid);
         require(address(manager) != address(0), "no Uniswap v4 PoolManager known for this chain");
 
+        (uint256 swapFeeBps, string memory shareName, string memory shareSymbol) = termsFromEnv();
+
         bytes memory creationCode = type(RebaseAbsorbHook).creationCode;
-        bytes memory constructorArgs = abi.encode(manager, _swapFeeBps, shareName, shareSymbol);
+        bytes memory constructorArgs = abi.encode(manager, swapFeeBps, shareName, shareSymbol);
 
         (address predicted, bytes32 salt) =
             HookMiner.find(Chains.CREATE2_DEPLOYER, FLAGS, creationCode, constructorArgs);
@@ -66,7 +88,7 @@ contract DeployRebaseAbsorb is Script {
         }
 
         vm.startBroadcast();
-        RebaseAbsorbHook hook = new RebaseAbsorbHook{salt: salt}(manager, _swapFeeBps, shareName, shareSymbol);
+        RebaseAbsorbHook hook = new RebaseAbsorbHook{salt: salt}(manager, swapFeeBps, shareName, shareSymbol);
         vm.stopBroadcast();
 
         require(address(hook) == predicted, "mined address did not match the deployment");

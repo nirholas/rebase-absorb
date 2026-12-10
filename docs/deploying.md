@@ -17,6 +17,9 @@ This hook needs `0x2a88` in those bits, from claiming:
 ```bash
 export PRIVATE_KEY=0x...
 export RPC_URL=https://mainnet.base.org
+export SWAP_FEE_BPS=30                  # basis points of the swap input, below 10000
+export SHARE_NAME="Rebase Absorb LP"    # name of the liquidity share token
+export SHARE_SYMBOL="RA-LP"             # its symbol
 
 # Dry run. Mines the salt, prints the address, sends nothing.
 forge script script/Deploy.s.sol --rpc-url $RPC_URL
@@ -24,6 +27,8 @@ forge script script/Deploy.s.sol --rpc-url $RPC_URL
 # For real.
 forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --verify
 ```
+
+The three terms are constructor arguments, so they are part of the init code and change the address the salt mines to. The script refuses a fee of 10000 or more and an empty name or symbol. `.env.example` lists them.
 
 Mining is a view loop that never reaches the chain, but it does consume script gas. On some chains it exhausts the default limit and fails with `EvmError: OutOfGas` inside the miner rather than anywhere informative. `--gas-limit 30000000000` fixes it and costs nothing.
 
