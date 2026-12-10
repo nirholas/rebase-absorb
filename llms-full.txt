@@ -1,21 +1,43 @@
 # rebase-absorb
 
-> A pool whose reserves are real tokens it holds itself, so anything that happens to those tokens happens to the people who supplied them.
+> A Uniswap v4 hook that turns a pool into a constant-product AMM whose reserves are real tokens held at the hook's own address, so rebasing, dividend-paying and fee-on-transfer tokens keep working. Liquidity providers hold ERC-20 shares. Unaudited.
 
 # RebaseAbsorb
 
-**A pool whose reserves are real tokens it holds itself, so anything that happens to those tokens happens to the people who supplied them.**
-
-A production Uniswap v4 hook. It holds no funds and takes no fee for itself. No owner, no pause switch, no upgrade path.
+RebaseAbsorb is a Uniswap v4 hook that turns a pool into a constant-product AMM whose reserves are real tokens held at the hook's own address, not ERC-6909 claims in the `PoolManager`. A rebase, a dividend or a transfer tax on those tokens is therefore already in the balance the next quote reads, and it accrues to the liquidity providers, who hold ERC-20 shares of the hook. It has no owner. It is **unaudited**.
 
 - **Site:** https://rebase-absorb.pages.dev
-- **Catalogue:** https://hookforge.pages.dev
 - **Contract:** [`src/hooks/RebaseAbsorbHook.sol`](src/hooks/RebaseAbsorbHook.sol)
+- **Catalogue:** the [HookForge](https://hookforge.pages.dev) collection this hook was spun out of
 - **Licence:** Apache-2.0
+
+## What it does
+
+| | |
+| --- | --- |
+| Callbacks | `beforeInitialize` (binds the hook to the first pool that initializes with it), `beforeAddLiquidity` and `beforeRemoveLiquidity` (both revert, because liquidity goes through the hook), `beforeSwap` (takes the whole swap). The swap callback returns a delta. Flag mask `0x2a88`. |
+| Curve | Constant product on the real reserves. `quote(zeroForOne, amountIn)` gives the output. The pool key's own `fee` and `tickSpacing` are ignored. |
+| Fee | `swapFeeBps` from the constructor, in basis points of the input, below 10000. It stays in the reserves, so it accrues to every share. The hook takes nothing for itself. |
+| Liquidity | `deposit(amount0Desired, amount1Desired)` and `withdraw(shares)` on the hook, not the pool. Shares are the hook's own ERC-20 token, with the name and symbol from the constructor. |
+| Reserves | The tokens at the hook's address plus any ERC-6909 claims it holds at the `PoolManager`. `reserves()` reads them and `pendingClaims()` shows the claim part. |
+| Swaps | Exact input only. The hook consumes the whole amount, so the pool's own AMM never runs. |
+| Pools served | One. The first pool that initializes with the hook binds it for good. |
+| Admin | None. No owner, pause switch, fee switch or upgrade path. The hook holds all the pool's funds itself, and shares are the only claim on them. |
+
+## What it does not do
+
+- **It does not use the pool's own liquidity.** `modifyLiquidity` on the pool reverts with `AddLiquidityThroughHook()`. Providers call `deposit` and `withdraw` on the hook. Wallets and routers that only know how to add liquidity through the `PoolManager` cannot supply to it.
+- **It does not do exact-output swaps.** They revert with `ExactOutputUnsupported()`, because a taxed transfer cannot be guaranteed to deliver an exact amount.
+- **It does not make a taxed swap input free.** A token that taxes the transfer into the `PoolManager` makes the router over-send to get the swap through. The pool quotes as if the whole input arrived, and when the claim is converted into tokens the transfer is taxed again, so the share holders bear that cut. A test pins it.
+- **It does not convert a swap's input at once.** The input sits as a claim until the next swap, deposit, withdrawal or `sweep()`, and a rebase that lands in that window misses that amount.
+- **It does not let you pick a pool.** The first pool to initialize with the hook binds it. A stranger can bind a fresh hook to a pool you did not mean, which costs a redeploy. A pool on the native currency binds but can never be used, because reserves are read with `balanceOf`.
+- **It does not take a slippage limit.** `deposit` and `swap` have no minimum-output argument at the hook level, so a caller protects itself with the quote and the router's own limit.
+- **It does not reach a third token.** An airdrop of a token that is not one of the pool's two sits at the hook address and nobody can claim it.
+- **It does not separate donations from deposits.** A direct transfer to the hook raises every share's value, which is harmless but moves value without a deposit.
 
 ## How it works
 
-Uniswap v4 keeps every pool's tokens in one singleton and tracks ownership as ERC-6909 claims. That is what makes it cheap, and it has a consequence nobody has been able to work around: a claim does not rebase. If a rebasing token gains supply, the gain lands on the singleton's balance, where it belongs to no pool in particular and cannot be attributed to one, because the singleton holds the same token for every pool that trades it.
+Uniswap v4 keeps every pool's tokens in one singleton and tracks ownership as ERC-6909 claims. That is what makes it cheap, and it has a consequence that wrapper tokens exist to work around: a claim does not rebase. If a rebasing token gains supply, the gain lands on the singleton's balance, where it belongs to no pool in particular and cannot be attributed to one, because the singleton holds the same token for every pool that trades it.
 
 The same is true of a dividend paid to holders, and of an airdrop. The value arrives and strands. That is a property of where the tokens sit, not of v4.
 
@@ -23,32 +45,58 @@ A hook serving one pool is not a singleton. If the reserves live at the hook's o
 
 Nothing has to notice. Holding real tokens costs more gas per swap than holding claims, and that is the whole trade. It is the right trade for exactly the tokens the claims model cannot serve.
 
-The same measurement makes fee-on-transfer tokens work, which is a second thing v4 cannot do. Because the hook quotes from what it actually received rather than from what the trader said they sent, a token that taxes its own transfers is priced correctly with no configuration, no oracle, and nothing to keep up to date when the token changes its own fee.
+The same habit of measuring balances makes some fee-on-transfer tokens work, which is a second thing v4 cannot do. The hook credits a deposit by what arrived and settles a payout by what the manager was credited, so a token that taxes its own transfers is accounted correctly going into and out of the pool, with no configuration, no oracle, and nothing to keep up to date when the token changes its own fee. A taxed swap input is the exception, described under the limitations.
 
 ## Prior art
 
-Wrappers are the standard answer: wstETH wraps a rebasing token into a fixed-balance one, and every AMM that supports fee-on-transfer tokens (Uniswap v2's supporting-fee router onwards) does so by measuring balances in the router. On v4 the received wisdom is that rebasing tokens need a wrapper, because the singleton cannot attribute a supply change to a pool. Moving the reserves to a per-pool hook address, so that the attribution question does not arise and the balance itself is the reserve, is the contribution here. It also covers what this catalogue listed separately as DividendPassthrough, since a dividend paid to holders is the same event as a rebase from the pool's point of view.
+Wrappers are the standard answer: wstETH wraps a rebasing token into a fixed-balance one, and Uniswap v2's supporting-fee router functions handle fee-on-transfer tokens by measuring balances rather than trusting the amount sent. On v4 the singleton cannot attribute a supply change to a pool, which is why a rebasing token is normally wrapped first. Moving the reserves to a per-pool hook address, so that the attribution question does not arise and the balance itself is the reserve, is what this hook does. A dividend paid to holders is the same event as a rebase from the pool's point of view, so it is covered the same way.
 
 ## Where it does not help
 
-Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed input needs a router that over-sends, as explained above, and is outside what a hook can fix. One swap's input is also held as a claim until the next swap or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody.
+Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed token is handled when the pool pays it out and when it is deposited, because both are measured by what arrived. It is not handled as a swap input: the router has to over-send to get the swap through, the pool quotes as if the whole input arrived, and when the claim is converted into tokens the transfer is taxed again, so the share holders bear that cut. That is outside what a hook can fix, because the tax cannot be known before the quote. One swap's input is also held as a claim until the next swap, deposit, withdrawal or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody. The first pool to initialize with the hook binds it for good, so a stranger can bind a fresh hook to a pool you did not mean (the cost is a redeploy), and a pool on the native currency binds but can never be used, because reserves are read with `balanceOf`.
 
 ## Using it
 
-Uniswap v4 removed `hookData` from `initialize`, so per-pool parameters arrive out of band. Fix them for a pool key whose pool does not exist yet, then initialize. Nobody can change them afterwards, including you.
+The constructor takes the `PoolManager`, the swap fee and the name and symbol of the share token. There is no per-pool configuration: the pool is whichever one initializes with the hook first, and the terms are fixed at deploy time.
 
 ```solidity
-// This hook needs no configuration.
+RebaseAbsorbHook hook = new RebaseAbsorbHook{salt: salt}(
+    poolManager,
+    30,                    // swapFeeBps: 0.30% of the input, kept in the reserves
+    "Rebase Absorb LP",    // share token name
+    "RA-LP"                // share token symbol
+);
 
-poolManager.initialize(key, startingSqrtPriceX96);
+PoolKey memory key = PoolKey(currency0, currency1, 3000, 60, IHooks(address(hook)));
+poolManager.initialize(key, startingSqrtPriceX96);   // binds the hook to this pool
+
+// Providers use the hook, not the pool. Approve both tokens to the hook first.
+uint256 shares = hook.deposit(1_000e18, 1_000e18);   // the first deposit sets the price
+(uint256 out0, uint256 out1) = hook.withdraw(shares);
+
+// A swap is an ordinary exact-input swap through any router.
+uint256 expected = hook.quote(true, 10e18);          // currency0 in, currency1 out
+(uint256 reserve0, uint256 reserve1) = hook.reserves();
+hook.sweep();                                        // optional: convert the last swap's input claim into tokens
 ```
 
+### Worked example
+
+With a fee of 30 and reserves of 1000 and 1000, a swap of 10 of currency0 has `afterFee = 10 * 9970`, so the output is `afterFee * 1000 / (1000 * 10000 + afterFee)`, which is just under 9.87 of currency1. Both the fee and the whole input stay in the reserves, so the pool is richer by that amount afterwards. If the token's supply then rebases up 10 percent, `reserves()` reads 10 percent more the moment the balance changes, and a provider's shares are worth 10 percent more with no transaction. A later `deposit` of 400 of one token against 100 of the other takes about 100 of the first, not 400: the amounts are trimmed to the pool's ratio before anything is pulled, and shares are minted for what arrived.
 
 ### Parameters
 
-This hook takes no per-pool configuration.
+| Parameter | Type | Units and limits |
+| --- | --- | --- |
+| `_poolManager` | `IPoolManager` | The chain's `PoolManager`. |
+| `_swapFeeBps` | `uint256` | Basis points of the swap input. Below 10000, otherwise `InvalidFee()`. 30 is 0.30%. |
+| `shareName`, `shareSymbol` | `string` | The ERC-20 name and symbol of the liquidity share. The deploy script refuses an empty one. |
+| `amount0Desired`, `amount1Desired` | `uint256` | Raw token units, the most the caller will supply. After the first deposit they are trimmed to the reserve ratio. The first one must mint more than 1000 shares, otherwise `InsufficientInitialLiquidity()`. |
+| `shares` | `uint256` | Share units to burn. Not 0, and not so few that both amounts round to 0, otherwise `AmountTooSmall()`. |
 
 ## What it reverts with
+
+v4 wraps a hook's reverts, so a rejected pool operation reaches the caller inside the `PoolManager`'s wrapper error. The errors raised on the hook's own functions (`deposit`, `withdraw`) arrive plain.
 
 | Error | Meaning |
 | --- | --- |
@@ -104,7 +152,7 @@ forge build
 forge test
 ```
 
-Foundry 1.7 or newer, Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
+Foundry (the tests here run on 1.10.1), Solidity 0.8.26, EVM version `cancun` (Uniswap v4 requires transient storage).
 
 ## Deploy
 
@@ -116,14 +164,44 @@ forge script script/Deploy.s.sol --rpc-url $RPC_URL
 forge script script/Deploy.s.sol --rpc-url $RPC_URL --broadcast --verify
 ```
 
-Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain. See [`docs/deploying.md`](docs/deploying.md).
+Needs `PRIVATE_KEY` in the environment and a funded deployer on the target chain, plus the three terms the constructor takes: `SWAP_FEE_BPS` (basis points, below 10000), `SHARE_NAME` and `SHARE_SYMBOL` (see [`.env.example`](.env.example)). The script refuses a fee of 10000 or more and an empty name or symbol, and the terms are part of the hook's init code, so they change the address it mines to. See [`docs/deploying.md`](docs/deploying.md).
 
 ## Status
 
-**Unaudited.** Built to an audited shape, on OpenZeppelin's audited hook bases, and tested against a real `PoolManager`. No third party has reviewed it. Read "where it does not help" above before putting money behind it.
+**Unaudited.** Tested against a real `PoolManager` (28 tests, including rebasing and fee-on-transfer tokens, that a deposit takes only what the reserve ratio can use, and that the deploy script builds the hook from the terms it is given), but no third party has reviewed it. No deployment is recorded in this repository: `hook.json` lists none. Read "what it does not do" and "where it does not help" before putting money behind it.
 
 Not affiliated with Uniswap Labs.
 
-## Star History
+## FAQ
 
-[![Star History Chart](https://api.star-history.com/svg?repos=nirholas/rebase-absorb&type=Date)](https://www.star-history.com/#nirholas/rebase-absorb&Date)
+### What is RebaseAbsorb?
+
+It is a Uniswap v4 hook that makes a pool a constant-product AMM whose reserves are real tokens held at the hook's own address. Because the reserves are balances, not claims in the `PoolManager`, a rebase, a dividend or a transfer tax on the pool's tokens is already in the next quote. Liquidity providers hold ERC-20 shares of the hook. It has no owner.
+
+### Why does a rebasing token not work in an ordinary v4 pool?
+
+v4 keeps every pool's tokens in one singleton and tracks them as ERC-6909 claims. A claim does not rebase, and a supply change on the singleton's balance belongs to no pool in particular. Wrapping the token first is the usual answer. Here the reserves live at a per-pool hook address, so the balance is the reserve and there is nothing to attribute.
+
+### How do liquidity providers add and remove liquidity?
+
+With `deposit(amount0Desired, amount1Desired)` and `withdraw(shares)` on the hook, after approving both tokens to it. The pool's own `modifyLiquidity` reverts with `AddLiquidityThroughHook()`. After the first deposit the amounts are trimmed to the pool's ratio before anything is pulled, so offering more of one side than the ratio can use does not spend it.
+
+### What does the first deposit do?
+
+It sets the price. It mints the square root of the two amounts received in shares, and locks 1000 of them in the hook so the share supply never returns to zero. The first deposit must be worth more than 1000 shares, otherwise it reverts with `InsufficientInitialLiquidity()`.
+
+### Which fee does the pool charge?
+
+`swapFeeBps` from the constructor, taken off the swap input and kept in the reserves, so it accrues to every share. The pool key's own `fee` and `tickSpacing` are ignored. The hook takes no fee for itself.
+
+### Does it work with fee-on-transfer tokens?
+
+On the way in and out, yes: a deposit is credited by what arrived and a payout is settled by what the `PoolManager` was credited. As a swap input, no. The router has to over-send, and the second transfer, when the input claim is converted into tokens, is taxed again and comes out of the reserves, so the share holders bear it. Exact-output swaps are refused.
+
+### Can I use it for several pools, or on the native currency?
+
+No. One hook serves one pool, bound by the first initialization, and a second one reverts. A pool on the native currency binds but can never be used, because the reserves are read with `balanceOf`. Deploy one hook per pair.
+
+### Is it audited, and who can take the funds?
+
+It is unaudited. The hook holds all the pool's funds itself and shares are the only claim on them. It has no owner, pause switch or upgrade path, and nothing in it sends funds anywhere but to a share holder withdrawing or a swapper being paid. A token that can seize or freeze balances can do so here, as anywhere else it is held.
