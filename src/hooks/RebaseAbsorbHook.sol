@@ -44,7 +44,7 @@ import {ForgeHook} from "../base/ForgeHook.sol";
  * @custom:slug rebase-absorb
  * @custom:family Curves
  * @custom:prior-art Wrappers are the standard answer: wstETH wraps a rebasing token into a fixed-balance one, and Uniswap v2's supporting-fee router functions handle fee-on-transfer tokens by measuring balances rather than trusting the amount sent. On v4 the singleton cannot attribute a supply change to a pool, which is why a rebasing token is normally wrapped first. Moving the reserves to a per-pool hook address, so that the attribution question does not arise and the balance itself is the reserve, is what this hook does. A dividend paid to holders is the same event as a rebase from the pool's point of view, so it is covered the same way.
- * @custom:limitation Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed token is handled when the pool pays it out and when it is deposited, because both are measured by what arrived. It is not handled as a swap input: the router has to over-send to get the swap through, the pool quotes as if the whole input arrived, and when the claim is converted into tokens the transfer is taxed again, so the share holders bear that cut. That is outside what a hook can fix, because the tax cannot be known before the quote. One swap's input is also held as a claim until the next swap, deposit, withdrawal or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody. The first pool to initialize with the hook binds it for good, so a stranger can bind a fresh hook to a pool you did not mean (the cost is a redeploy), and a pool on the native currency binds but can never be used, because reserves are read with `balanceOf`.
+ * @custom:limitation Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed token is handled when the pool pays it out and when it is deposited, because both are measured by what arrived. It is not handled as a swap input: the router has to over-send to get the swap through, the pool quotes as if the whole input arrived, and when the claim is converted into tokens the transfer is taxed again, so the share holders bear that cut. That is outside what a hook can fix, because the tax cannot be known before the quote. One swap's input is also held as a claim until the next swap, deposit, withdrawal or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount, unless it is negative and leaves the manager holding less than the claim, in which case the shortfall is written off when the claim converts. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody. The first pool to initialize with the hook binds it for good, so a stranger can bind a fresh hook to a pool you did not mean (the cost is a redeploy), and a pool on the native currency binds but can never be used, because reserves are read with `balanceOf`.
  * @custom:chains base,arbitrum,unichain,robinhood,ethereum,optimism,polygon,bnb
  */
 contract RebaseAbsorbHook is ForgeHook, ERC20, IUnlockCallback {
@@ -147,12 +147,24 @@ contract RebaseAbsorbHook is ForgeHook, ERC20, IUnlockCallback {
         _sweepOne(poolKey.currency1);
     }
 
-    /// @dev As {_sweep}, for one currency. A claim is always backed, so this cannot fail for want of balance.
+    /**
+     * @dev As {_sweep}, for one currency.
+     *
+     * A claim is backed by tokens sitting in the manager, and a negative rebase shrinks those tokens without touching
+     * the claim. If the manager no longer holds enough to honour the claim, taking it at face value would revert, and
+     * since every entry point converts claims first, the pool would refuse every withdrawal until somebody topped the
+     * manager up. So only what the manager holds is taken and the rest is cleared: that shortfall is this pool's own
+     * share of the rebase, and the providers bear it exactly as they bear a rebase on the tokens the hook holds.
+     */
     function _sweepOne(Currency currency) private {
         uint256 held = poolManager.balanceOf(address(this), currency.toId());
         if (held == 0) return;
         poolManager.burn(address(this), currency.toId(), held);
-        poolManager.take(currency, address(this), held);
+
+        uint256 backing = IERC20(Currency.unwrap(currency)).balanceOf(address(poolManager));
+        uint256 taken = held < backing ? held : backing;
+        if (taken > 0) poolManager.take(currency, address(this), taken);
+        if (taken < held) poolManager.clear(currency, held - taken);
     }
 
     /// @notice The constant-product quote for `amountIn`, net of the swap fee.

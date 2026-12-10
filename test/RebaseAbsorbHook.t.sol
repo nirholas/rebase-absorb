@@ -228,6 +228,29 @@ contract RebaseAbsorbHookTest is ForgeTest {
         assertTrue(quoteBefore != quoteAfter, "the quote moved with the supply");
     }
 
+    /**
+     * @dev A negative rebase that lands while a swap's input is still a claim leaves the manager holding fewer tokens
+     * than the claim says. Converting the claim at face value then fails, and since every entry point converts claims
+     * first, the pool would refuse every withdrawal, deposit, swap and sweep. The shortfall is the pool's own share of
+     * the rebase, so it is written off and the providers can still leave.
+     */
+    function test_aNegativeRebaseWhileAnInputIsAClaimDoesNotLockTheProvidersIn() public {
+        bool rebasingIn = _taxedIsOutputDirection();
+        swap(poolKey, rebasingIn, -100e18, ZERO_BYTES);
+        (uint256 claims0, uint256 claims1) = hook.pendingClaims();
+        assertGt(rebasingIn ? claims0 : claims1, 0, "the input is still a claim");
+
+        rebasing.rebase(9_000); // -10% while the input sits in the manager
+
+        uint256 shares = hook.balanceOf(address(this));
+        (uint256 amount0, uint256 amount1) = hook.withdraw(shares);
+        assertGt(amount0, 0, "the provider got currency0 back");
+        assertGt(amount1, 0, "and currency1");
+
+        (claims0, claims1) = hook.pendingClaims();
+        assertEq(claims0 + claims1, 0, "the claim was converted, with the shortfall written off");
+    }
+
     function test_aRebaseNeedsNobodyToNoticeIt() public {
         rebasing.rebase(11_000);
         // No poke, no settle, no keeper: the very next quote already reflects it.
