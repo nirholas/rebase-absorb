@@ -6,12 +6,66 @@ import {IHooks} from "@uniswap/v4-core/src/interfaces/IHooks.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {ModifyLiquidityParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {ModifyLiquidityParams, SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
+import {IUnlockCallback} from "@uniswap/v4-core/src/interfaces/callback/IUnlockCallback.sol";
+import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
+import {TransientStateLibrary} from "@uniswap/v4-core/src/libraries/TransientStateLibrary.sol";
 
 import {RebaseAbsorbHook} from "src/hooks/RebaseAbsorbHook.sol";
 import {RebasingToken} from "src/demo/RebasingToken.sol";
 import {FeeOnTransferToken} from "src/demo/FeeOnTransferToken.sol";
 import {ForgeTest} from "./utils/ForgeTest.sol";
+
+/// @dev A router that pays more than the swap needs, so a token that taxes its own transfers still leaves the manager
+/// credited with the full input. It takes back whatever credit is left over and sends the output to the payer.
+contract OverSendingRouter is IUnlockCallback {
+    using TransientStateLibrary for IPoolManager;
+
+    IPoolManager public immutable manager;
+
+    struct Job {
+        PoolKey key;
+        bool zeroForOne;
+        uint256 amountIn;
+        uint256 gross;
+        address payer;
+    }
+
+    constructor(IPoolManager _manager) {
+        manager = _manager;
+    }
+
+    function swap(PoolKey memory key, bool zeroForOne, uint256 amountIn, uint256 gross) external {
+        manager.unlock(abi.encode(Job(key, zeroForOne, amountIn, gross, msg.sender)));
+    }
+
+    function unlockCallback(bytes calldata raw) external returns (bytes memory) {
+        Job memory job = abi.decode(raw, (Job));
+        (Currency currencyIn, Currency currencyOut) =
+            job.zeroForOne ? (job.key.currency0, job.key.currency1) : (job.key.currency1, job.key.currency0);
+
+        manager.swap(
+            job.key,
+            SwapParams(
+                job.zeroForOne,
+                -int256(job.amountIn),
+                job.zeroForOne ? TickMath.MIN_SQRT_PRICE + 1 : TickMath.MAX_SQRT_PRICE - 1
+            ),
+            ""
+        );
+
+        manager.sync(currencyIn);
+        IERC20(Currency.unwrap(currencyIn)).transferFrom(job.payer, address(manager), job.gross);
+        manager.settle();
+
+        int256 leftIn = manager.currencyDelta(address(this), currencyIn);
+        if (leftIn > 0) manager.take(currencyIn, job.payer, uint256(leftIn));
+        int256 owedOut = manager.currencyDelta(address(this), currencyOut);
+        if (owedOut > 0) manager.take(currencyOut, job.payer, uint256(owedOut));
+        return "";
+    }
+}
 
 contract RebaseAbsorbHookTest is ForgeTest {
     RebaseAbsorbHook internal hook;
@@ -95,6 +149,44 @@ contract RebaseAbsorbHookTest is ForgeTest {
     function test_exactOutputIsRefusedRatherThanApproximated() public {
         vm.expectRevert();
         swap(poolKey, true, 1e18, ZERO_BYTES);
+    }
+
+    /// @dev Pinned: whoever initializes first chooses the pool, so a stranger can bind a freshly deployed hook to a pool
+    /// the deployer did not mean. The cost is one redeploy, since the hook holds nothing until somebody deposits.
+    function test_anyoneCanBindAFreshHookToAPoolOfTheirChoosing() public {
+        RebaseAbsorbHook fresh = RebaseAbsorbHook(
+            deployHookToNamespace(
+                "src/hooks/RebaseAbsorbHook.sol:RebaseAbsorbHook",
+                FLAGS,
+                abi.encode(address(manager), FEE_BPS, "Fresh LP", "F-LP"),
+                0x5555
+            )
+        );
+
+        vm.prank(alice);
+        manager.initialize(PoolKey(currency0, currency1, 100, 1, IHooks(address(fresh))), SQRT_PRICE_1_1);
+
+        (Currency bound0,,,,) = fresh.poolKey();
+        assertEq(Currency.unwrap(bound0), Currency.unwrap(currency0), "the first caller's pool is the hook's pool for good");
+        vm.expectRevert(); // v4 wraps the hook's AlreadyBound() in its own error
+        manager.initialize(PoolKey(cur0, cur1, 3000, 60, IHooks(address(fresh))), SQRT_PRICE_1_1);
+    }
+
+    /// @dev Pinned: the reserves are read with `balanceOf`, so a pool on the chain's native currency can be created
+    /// but never quoted, deposited into or swapped.
+    function test_aNativeCurrencyPoolBindsButCannotBeUsed() public {
+        RebaseAbsorbHook fresh = RebaseAbsorbHook(
+            deployHookToNamespace(
+                "src/hooks/RebaseAbsorbHook.sol:RebaseAbsorbHook",
+                FLAGS,
+                abi.encode(address(manager), FEE_BPS, "Native LP", "N-LP"),
+                0x6666
+            )
+        );
+        manager.initialize(PoolKey(Currency.wrap(address(0)), cur0, 3000, 60, IHooks(address(fresh))), SQRT_PRICE_1_1);
+
+        vm.expectRevert();
+        fresh.reserves();
     }
 
     // --- rebasing -----------------------------------------------------------
@@ -191,6 +283,39 @@ contract RebaseAbsorbHookTest is ForgeTest {
         swap(poolKey, zeroForOne, -50e18, ZERO_BYTES);
     }
 
+    /**
+     * @dev What a taxed input costs the pool, pinned.
+     *
+     * A router that over-sends gets the swap through, and the swap is quoted as if the whole input arrived. The input
+     * is held as a claim at face value until the next swap or a sweep converts it, and converting it is a transfer out
+     * of the manager, which the token taxes. So the pool ends up holding less of the taxed token than it was credited
+     * and paid out against, and that shortfall is borne by the share holders, not by the trader. The hook cannot
+     * measure the tax before it quotes, so this is documented rather than fixed.
+     */
+    function test_aTaxedInputIsTaxedAgainWhenTheClaimIsConvertedAndThePoolBearsIt() public {
+        OverSendingRouter router = new OverSendingRouter(manager);
+        IERC20(Currency.unwrap(cur0)).approve(address(router), type(uint256).max);
+        IERC20(Currency.unwrap(cur1)).approve(address(router), type(uint256).max);
+
+        bool zeroForOne = !_taxedIsOutputDirection();
+        uint256 amountIn = 50e18;
+        uint256 gross = (amountIn * 10_000) / (10_000 - TRANSFER_TAX_BPS) + 1;
+
+        (uint256 before0, uint256 before1) = hook.reserves();
+        router.swap(poolKey, zeroForOne, amountIn, gross);
+
+        (uint256 claimed0, uint256 claimed1) = hook.reserves();
+        uint256 taxedBeforeSweep = zeroForOne ? claimed0 : claimed1;
+        assertEq(taxedBeforeSweep, (zeroForOne ? before0 : before1) + amountIn, "quoted as if the whole input arrived");
+
+        hook.sweep();
+        (uint256 swept0, uint256 swept1) = hook.reserves();
+        uint256 taxedAfterSweep = zeroForOne ? swept0 : swept1;
+
+        uint256 shortfall = taxedBeforeSweep - taxedAfterSweep;
+        assertApproxEqAbs(shortfall, (amountIn * TRANSFER_TAX_BPS) / 10_000, 1, "the pool lost the token's cut of the input");
+    }
+
     /// @dev Swaps and reports what the caller's output balance actually gained.
     function _swapAndMeasure(bool zeroForOne, uint256 amountIn) private returns (uint256) {
         IERC20 out = IERC20(Currency.unwrap(zeroForOne ? cur1 : cur0));
@@ -223,6 +348,57 @@ contract RebaseAbsorbHookTest is ForgeTest {
 
         assertGt(shares, 0, "alice got a position");
         assertEq(hook.balanceOf(alice), shares, "and it is hers");
+    }
+
+    // --- deposits trim to the reserve ratio ---------------------------------
+
+    function _aliceApproves() private {
+        vm.startPrank(alice);
+        IERC20(Currency.unwrap(cur0)).approve(address(hook), type(uint256).max);
+        IERC20(Currency.unwrap(cur1)).approve(address(hook), type(uint256).max);
+        vm.stopPrank();
+    }
+
+    function _balanceOf(Currency currency, address who) private view returns (uint256) {
+        return IERC20(Currency.unwrap(currency)).balanceOf(who);
+    }
+
+    /// @dev The pool holds the two tokens at about one to one, so 400 offered against 100 can only use about 100.
+    function test_aDepositDoesNotTakeTheSideOfferedInExcessOfTheRatio() public {
+        _aliceApproves();
+        uint256 before1 = _balanceOf(cur1, alice);
+
+        vm.prank(alice);
+        hook.deposit(100e18, 400e18);
+
+        uint256 spent1 = before1 - _balanceOf(cur1, alice);
+        assertLt(spent1, 150e18, "alice offered 400 of currency1 and only about 100 of it can be used");
+    }
+
+    function test_aDepositDoesNotTakeTheOtherSideOfferedInExcessEither() public {
+        _aliceApproves();
+        uint256 before0 = _balanceOf(cur0, alice);
+
+        vm.prank(alice);
+        hook.deposit(400e18, 100e18);
+
+        uint256 spent0 = before0 - _balanceOf(cur0, alice);
+        assertLt(spent0, 150e18, "alice offered 400 of currency0 and only about 100 of it can be used");
+    }
+
+    /// @dev Trimming must not cost the depositor shares: an unbalanced offer mints what its limiting side earns.
+    function test_anUnbalancedDepositMintsTheSameSharesAsTheBalancedOneItContains() public {
+        _aliceApproves();
+        uint256 snapshot = vm.snapshotState();
+
+        vm.prank(alice);
+        uint256 unbalanced = hook.deposit(100e18, 400e18);
+
+        vm.revertToState(snapshot);
+        vm.prank(alice);
+        uint256 balanced = hook.deposit(100e18, 100e18);
+
+        assertApproxEqRel(unbalanced, balanced, 0.01e18, "the excess earns nothing, so it must not be paid for");
     }
 
     // --- invariants ---------------------------------------------------------

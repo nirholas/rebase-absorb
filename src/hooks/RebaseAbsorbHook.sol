@@ -21,7 +21,7 @@ import {ForgeHook} from "../base/ForgeHook.sol";
  * the people who supplied them.
  *
  * @dev Uniswap v4 keeps every pool's tokens in one singleton and tracks ownership as ERC-6909 claims. That is what
- * makes it cheap, and it has a consequence nobody has been able to work around: a claim does not rebase. If a
+ * makes it cheap, and it has a consequence that wrapper tokens exist to work around: a claim does not rebase. If a
  * rebasing token gains supply, the gain lands on the singleton's balance, where it belongs to no pool in particular
  * and cannot be attributed to one, because the singleton holds the same token for every pool that trades it. The same
  * is true of a dividend paid to holders, and of an airdrop. The value arrives and strands.
@@ -35,15 +35,16 @@ import {ForgeHook} from "../base/ForgeHook.sol";
  * Holding real tokens costs more gas per swap than holding claims, and that is the whole trade. It is the right trade
  * for exactly the tokens the claims model cannot serve.
  *
- * The same measurement makes fee-on-transfer tokens work, which is a second thing v4 cannot do. Because the hook
- * quotes from what it actually received rather than from what the trader said they sent, a token that taxes its own
- * transfers is priced correctly with no configuration, no oracle, and nothing to keep up to date when the token
- * changes its own fee.
+ * The same habit of measuring balances makes some fee-on-transfer tokens work, which is a second thing v4 cannot do.
+ * The hook credits a deposit by what arrived and settles a payout by what the manager was credited, so a token that
+ * taxes its own transfers is accounted correctly going into and out of the pool, with no configuration, no oracle,
+ * and nothing to keep up to date when the token changes its own fee. A taxed swap input is the exception, described
+ * under the limitations.
  *
  * @custom:slug rebase-absorb
  * @custom:family Curves
- * @custom:prior-art Wrappers are the standard answer: wstETH wraps a rebasing token into a fixed-balance one, and every AMM that supports fee-on-transfer tokens (Uniswap v2's supporting-fee router onwards) does so by measuring balances in the router. On v4 the received wisdom is that rebasing tokens need a wrapper, because the singleton cannot attribute a supply change to a pool. Moving the reserves to a per-pool hook address, so that the attribution question does not arise and the balance itself is the reserve, is the contribution here. It also covers what this catalogue listed separately as DividendPassthrough, since a dividend paid to holders is the same event as a rebase from the pool's point of view.
- * @custom:limitation Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed input needs a router that over-sends, as explained above, and is outside what a hook can fix. One swap's input is also held as a claim until the next swap or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody.
+ * @custom:prior-art Wrappers are the standard answer: wstETH wraps a rebasing token into a fixed-balance one, and Uniswap v2's supporting-fee router functions handle fee-on-transfer tokens by measuring balances rather than trusting the amount sent. On v4 the singleton cannot attribute a supply change to a pool, which is why a rebasing token is normally wrapped first. Moving the reserves to a per-pool hook address, so that the attribution question does not arise and the balance itself is the reserve, is what this hook does. A dividend paid to holders is the same event as a rebase from the pool's point of view, so it is covered the same way.
+ * @custom:limitation Real transfers on every swap, which is more gas than the claims model and the reason v4 does not do this by default. Exact-output swaps are refused outright rather than approximated: a taxed transfer cannot deliver an exact amount to the recipient, so promising one would be a lie the contract could not keep. A taxed token is handled when the pool pays it out and when it is deposited, because both are measured by what arrived. It is not handled as a swap input: the router has to over-send to get the swap through, the pool quotes as if the whole input arrived, and when the claim is converted into tokens the transfer is taxed again, so the share holders bear that cut. That is outside what a hook can fix, because the tax cannot be known before the quote. One swap's input is also held as a claim until the next swap, deposit, withdrawal or a `sweep` converts it, and a rebase that lands in that window applies to everything except that amount. Reading the balance as the reserve also means a direct transfer to the hook is a donation to every share, which is harmless but is a way to move share value without a deposit. A token that can seize or freeze balances can do so here, exactly as it can anywhere else it is held. And only the pool's own two tokens are absorbed; an airdrop of a third token sits at the hook address with no way to reach anybody. The first pool to initialize with the hook binds it for good, so a stranger can bind a fresh hook to a pool you did not mean (the cost is a redeploy), and a pool on the native currency binds but can never be used, because reserves are read with `balanceOf`.
  * @custom:chains base,arbitrum,unichain,robinhood,ethereum,optimism,polygon,bnb
  */
 contract RebaseAbsorbHook is ForgeHook, ERC20, IUnlockCallback {
@@ -170,11 +171,25 @@ contract RebaseAbsorbHook is ForgeHook, ERC20, IUnlockCallback {
         return (afterFee * reserveOut) / (reserveIn * BPS + afterFee);
     }
 
-    /// @notice Deposit both sides and receive shares. Amounts are trimmed to the reserve ratio.
+    /**
+     * @notice Deposit both sides and receive shares. Only as much of each side is taken as the reserve ratio can use.
+     *
+     * @dev After the first deposit, which sets the price, the amounts offered are trimmed to the pool's ratio before
+     * anything is pulled: offering 400 of one token against 100 of the other takes about 100 of the first, not 400.
+     * Shares are then minted for what actually arrived, so a token that taxes its own transfers credits only what
+     * turned up. That tax is not predicted, so a taxed side can leave the other side marginally over-supplied, and
+     * the surplus stays in the pool for every share holder.
+     */
     function deposit(uint256 amount0Desired, uint256 amount1Desired) external returns (uint256 shares) {
         poolManager.unlock("");
         (uint256 reserve0, uint256 reserve1) = reserves();
         uint256 supply = totalSupply();
+
+        if (supply != 0 && reserve0 != 0 && reserve1 != 0) {
+            uint256 amount1ForAll0 = (amount0Desired * reserve1) / reserve0;
+            if (amount1ForAll0 <= amount1Desired) amount1Desired = amount1ForAll0;
+            else amount0Desired = (amount1Desired * reserve0) / reserve1;
+        }
 
         // Measured rather than assumed, so a token that taxes the deposit credits only what turned up.
         uint256 got0 = _pullMeasured(poolKey.currency0, amount0Desired);
@@ -264,12 +279,14 @@ contract RebaseAbsorbHook is ForgeHook, ERC20, IUnlockCallback {
     }
 
     /**
-     * @dev Takes the whole swap, quoting from what actually arrived.
+     * @dev Takes the whole swap, quoting against the real reserves.
      *
-     * The order matters and is the point. The input is taken into the hook first and the reserves are read before
-     * that happens, so the quote is computed from a real receipt against a real prior reserve. A hook that quoted
-     * first and settled afterwards would be trusting the trader's number, which is exactly the assumption a
-     * fee-on-transfer token breaks.
+     * The reserves are read after the sweep and before this swap's input is counted, so the quote is against the pool
+     * as it stood, in real tokens. The payout is settled and the delta declared from what the manager was credited
+     * rather than from what the hook sent, which is what lets a taxed output balance. The input is quoted at the
+     * amount the swapper asked to spend, because that is what the manager is credited once the router settles. A token
+     * that taxes the transfer into the manager makes the router over-send, and is then taxed again when the claim is
+     * converted into tokens: that second cut comes out of the reserves.
      */
     function _beforeSwap(address sender, PoolKey calldata key, SwapParams calldata params, bytes calldata)
         internal
